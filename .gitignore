@@ -1,0 +1,46 @@
+# Rust build & packaging artifacts
+/target/
+/build/
+/dist/
+Cargo.lock.bak
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.ilk
+
+# Runtime data & SQLite databases
+/data/
+/assets/
+/screenshots/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.zst
+
+# Secrets & local configs
+.env
+.env.*
+!.env.example
+config.local.*
+*.local.toml
+*.key
+*.pem
+
+# Logs & temporary files
+/logs/
+*.log
+/tmp/
+*.tmp
+*.bak
+
+# IDE & OS metadata
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini
