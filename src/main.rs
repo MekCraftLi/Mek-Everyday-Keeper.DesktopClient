@@ -3,7 +3,7 @@ use keeper_agent::control::server::{spawn_local_control_server, CollectorControl
 use keeper_agent::core::dhash::{compute_rgba_dhash, format_dhash};
 use keeper_agent::core::engine::CollectorEngine;
 use keeper_agent::core::model::now_utc_ms;
-use keeper_agent::platform::init_native_platform;
+use keeper_agent::platform::{handle_autostart_cmd, init_native_platform, start_desktop_ui};
 use keeper_agent::storage::sqlite::LocalStore;
 use keeper_agent::sync::worker::SyncWorker;
 use keeper_agent::{target_os, AGENT_NAME, VERSION};
@@ -42,6 +42,7 @@ fn main() -> ExitCode {
         "resume" => call_local(&control_url, "POST", "/api/v1/collector/resume", None),
         "capture" => call_local(&control_url, "POST", "/api/v1/collector/capture", None),
         "sync" => call_local(&control_url, "POST", "/api/v1/sync/now", None),
+        "autostart" => handle_autostart_cmd(&args[2..]),
         "probe" => run_probe(),
         "daemon" => run_daemon(&args[2..]),
         other => Err(format!("unknown subcommand {:?}", other)),
@@ -199,13 +200,30 @@ fn run_daemon(args: &[String]) -> Result<String, String> {
     let hook_rx = platform.hook_rx;
     let mut engine = CollectorEngine::new(
         cfg.clone(),
-        store,
+        store.clone(),
         control.clone(),
         platform.window_provider,
         platform.idle_detector,
         platform.capturer,
         platform.metric_sampler,
     )?;
+
+    let no_tray = args.iter().any(|a| a == "--no-tray");
+    let no_away = args.iter().any(|a| a == "--no-away-prompt");
+    let (away_tx, away_rx) = std::sync::mpsc::channel();
+    if cfg.collector.enable_away_prompt && !no_away {
+        engine.set_away_sender(away_tx);
+    }
+
+    start_desktop_ui(
+        cfg.collector.enable_tray && !no_tray,
+        cfg.collector.enable_away_prompt && !no_away,
+        Some(away_rx),
+        control.clone(),
+        store,
+        sync_worker.clone(),
+        cfg.server.base_url.clone(),
+    );
 
     eprintln!(
         "{} v{} daemon started (os={}, local_control={})",

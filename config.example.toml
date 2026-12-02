@@ -27,6 +27,8 @@ screenshot_interval_sec = 180
 metrics_interval_sec = 10
 enable_screenshots = true
 enable_metrics = true
+enable_tray = true
+enable_away_prompt = true
 
 [privacy]
 redact_processes = ["KeePassXC.exe", "1Password.exe"]

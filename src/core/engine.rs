@@ -21,6 +21,12 @@ struct ActiveSegment {
     active_ticks: u32,
 }
 
+pub struct AwayEvent {
+    pub start_at: i64,
+    pub end_at: i64,
+    pub duration_sec: i64,
+}
+
 pub struct CollectorEngine {
     cfg: Config,
     store: Arc<LocalStore>,
@@ -31,6 +37,7 @@ pub struct CollectorEngine {
     idle_detector: Box<dyn IdleAudioDetector>,
     capturer: Option<Box<dyn ScreenCapturer>>,
     metric_sampler: Option<Box<dyn MetricSampler>>,
+    away_tx: Option<std::sync::mpsc::Sender<AwayEvent>>,
     current: Option<ActiveSegment>,
     last_dhash: Option<u64>,
     last_screenshot_ms: i64,
@@ -61,12 +68,17 @@ impl CollectorEngine {
             idle_detector,
             capturer,
             metric_sampler,
+            away_tx: None,
             current: None,
             last_dhash: None,
             last_screenshot_ms: 0,
             last_metrics_ms: 0,
             away_started_ms: None,
         })
+    }
+
+    pub fn set_away_sender(&mut self, tx: std::sync::mpsc::Sender<AwayEvent>) {
+        self.away_tx = Some(tx);
     }
 
     /// Processes any queued push window events from OS hooks, then executes one 1Hz tick
@@ -100,7 +112,7 @@ impl CollectorEngine {
         let in_meeting = !locked && self.idle_detector.is_in_meeting_or_media().unwrap_or(false);
         let is_idle = locked || (!in_meeting && idle_sec >= self.cfg.collector.idle_threshold_sec);
 
-        // Track away return transitions for future backfill notifications.
+        // Track away return transitions for interactive Away Time backfill prompts.
         if is_idle {
             if self.away_started_ms.is_none() {
                 self.away_started_ms = Some(now_ms - (idle_sec as i64) * 1000);
@@ -112,6 +124,13 @@ impl CollectorEngine {
                     "away_returned: start_at={} end_at={} duration_sec={}",
                     away_start, now_ms, away_dur_sec
                 );
+                if let Some(tx) = &self.away_tx {
+                    let _ = tx.send(AwayEvent {
+                        start_at: away_start,
+                        end_at: now_ms,
+                        duration_sec: away_dur_sec,
+                    });
+                }
             }
         }
 
@@ -371,6 +390,8 @@ mod tests {
                 enable_screenshots: true,
                 enable_metrics: true,
                 dhash_dedup_threshold: 3,
+                enable_tray: false,
+                enable_away_prompt: true,
             },
             privacy: PrivacyConfig::default(),
             rules: vec![],
@@ -386,6 +407,9 @@ mod tests {
             Some(Box::new(MockMetrics)),
         )
         .unwrap();
+
+        let (away_tx, away_rx) = mpsc::channel();
+        engine.set_away_sender(away_tx);
 
         let (tx, rx) = mpsc::channel();
         let t0 = 1700000000000i64;
@@ -441,5 +465,14 @@ mod tests {
         let teams = evs.iter().find(|e| e.process_name == "Teams.exe").unwrap();
         assert!(teams.in_meeting);
         assert!(!teams.is_idle, "meeting must suppress false idle detection");
+
+        // Verify AwayEvent fires when returning from non-meeting idle >= threshold.
+        meeting.store(false, Ordering::Relaxed);
+        idle.store(90, Ordering::Relaxed);
+        engine.step(Some(&rx), t0 + 100_000);
+        idle.store(0, Ordering::Relaxed);
+        engine.step(Some(&rx), t0 + 195_000);
+        let away = away_rx.try_recv().expect("expected AwayEvent on return from idle");
+        assert!(away.duration_sec >= 90);
     }
 }

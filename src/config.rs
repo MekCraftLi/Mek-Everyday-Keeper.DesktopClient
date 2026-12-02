@@ -62,6 +62,10 @@ pub struct CollectorConfig {
     pub enable_metrics: bool,
     #[serde(default = "default_dhash_threshold")]
     pub dhash_dedup_threshold: u32,
+    #[serde(default = "default_true")]
+    pub enable_tray: bool,
+    #[serde(default = "default_true")]
+    pub enable_away_prompt: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
