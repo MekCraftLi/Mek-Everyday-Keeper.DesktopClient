@@ -101,7 +101,7 @@ pub fn query_autostart() -> Result<Option<String>, String> {
             None,
             None,
             Some(buf.as_mut_ptr() as *mut u8),
-            &mut byte_len,
+            Some(&mut byte_len),
         );
         let _ = RegCloseKey(hkey);
         if q_status.is_err() || byte_len < 2 {
