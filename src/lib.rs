@@ -1,3 +1,9 @@
+pub mod config;
+pub mod control;
+pub mod core;
+pub mod storage;
+pub mod sync;
+
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const AGENT_NAME: &str = "mek-everyday-keeper-desktop-client";
 
