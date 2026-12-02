@@ -1,0 +1,445 @@
+use crate::config::Config;
+use crate::control::server::CollectorControlState;
+use crate::core::autotag::AutoTagEngine;
+use crate::core::context::enrich_context;
+use crate::core::dhash::{compute_rgba_dhash, format_dhash, hamming_distance};
+use crate::core::model::{new_ulid, ForegroundSnapshot, WindowEvent};
+use crate::core::ports::{IdleAudioDetector, MetricSampler, ScreenCapturer, WindowProvider};
+use crate::core::privacy::PrivacyFilter;
+use crate::storage::sqlite::LocalStore;
+use std::sync::atomic::Ordering;
+use std::sync::mpsc::Receiver;
+use std::sync::Arc;
+
+struct ActiveSegment {
+    id: String,
+    snapshot: ForegroundSnapshot,
+    start_at: i64,
+    is_idle: bool,
+    in_meeting: bool,
+    total_ticks: u32,
+    active_ticks: u32,
+}
+
+pub struct CollectorEngine {
+    cfg: Config,
+    store: Arc<LocalStore>,
+    control: Arc<CollectorControlState>,
+    privacy: PrivacyFilter,
+    autotag: AutoTagEngine,
+    window_provider: Box<dyn WindowProvider>,
+    idle_detector: Box<dyn IdleAudioDetector>,
+    capturer: Option<Box<dyn ScreenCapturer>>,
+    metric_sampler: Option<Box<dyn MetricSampler>>,
+    current: Option<ActiveSegment>,
+    last_dhash: Option<u64>,
+    last_screenshot_ms: i64,
+    last_metrics_ms: i64,
+    away_started_ms: Option<i64>,
+}
+
+impl CollectorEngine {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        cfg: Config,
+        store: Arc<LocalStore>,
+        control: Arc<CollectorControlState>,
+        window_provider: Box<dyn WindowProvider>,
+        idle_detector: Box<dyn IdleAudioDetector>,
+        capturer: Option<Box<dyn ScreenCapturer>>,
+        metric_sampler: Option<Box<dyn MetricSampler>>,
+    ) -> Result<Self, String> {
+        let privacy = PrivacyFilter::new(&cfg.privacy)?;
+        let autotag = AutoTagEngine::new(&cfg.rules)?;
+        Ok(Self {
+            cfg,
+            store,
+            control,
+            privacy,
+            autotag,
+            window_provider,
+            idle_detector,
+            capturer,
+            metric_sampler,
+            current: None,
+            last_dhash: None,
+            last_screenshot_ms: 0,
+            last_metrics_ms: 0,
+            away_started_ms: None,
+        })
+    }
+
+    /// Processes any queued push window events from OS hooks, then executes one 1Hz tick
+    /// (idle/meeting detection, segment accounting, periodic screenshot capture & system metrics).
+    pub fn step(&mut self, hook_rx: Option<&Receiver<ForegroundSnapshot>>, now_ms: i64) {
+        if self.control.is_paused() {
+            self.flush_current(now_ms);
+            return;
+        }
+
+        // 1. Drain event-driven foreground updates pushed by SetWinEventHook.
+        let mut latest_hook_snap: Option<ForegroundSnapshot> = None;
+        if let Some(rx) = hook_rx {
+            while let Ok(mut snap) = rx.try_recv() {
+                enrich_context(&mut snap);
+                latest_hook_snap = Some(snap);
+            }
+        }
+
+        // Fallback query if no current segment yet (e.g. startup before first window switch).
+        if latest_hook_snap.is_none() && self.current.is_none() {
+            if let Ok(Some(mut snap)) = self.window_provider.current_foreground() {
+                enrich_context(&mut snap);
+                latest_hook_snap = Some(snap);
+            }
+        }
+
+        // 2. Single 1Hz idle, lock-screen, and audio/meeting check.
+        let idle_sec = self.idle_detector.system_idle_sec().unwrap_or(0);
+        let locked = self.idle_detector.is_session_locked().unwrap_or(false);
+        let in_meeting = !locked && self.idle_detector.is_in_meeting_or_media().unwrap_or(false);
+        let is_idle = locked || (!in_meeting && idle_sec >= self.cfg.collector.idle_threshold_sec);
+
+        // Track away return transitions for future backfill notifications.
+        if is_idle {
+            if self.away_started_ms.is_none() {
+                self.away_started_ms = Some(now_ms - (idle_sec as i64) * 1000);
+            }
+        } else if let Some(away_start) = self.away_started_ms.take() {
+            let away_dur_sec = (now_ms - away_start) / 1000;
+            if away_dur_sec >= self.cfg.collector.idle_threshold_sec as i64 {
+                eprintln!(
+                    "away_returned: start_at={} end_at={} duration_sec={}",
+                    away_start, now_ms, away_dur_sec
+                );
+            }
+        }
+
+        // 3. Detect context / idle / meeting transition.
+        let needs_switch = match (&self.current, &latest_hook_snap) {
+            (None, Some(_)) => true,
+            (Some(cur), Some(next)) => {
+                cur.snapshot != *next || cur.is_idle != is_idle || cur.in_meeting != in_meeting
+            }
+            (Some(cur), None) => cur.is_idle != is_idle || cur.in_meeting != in_meeting,
+            (None, None) => false,
+        };
+
+        if needs_switch {
+            let next_snap = latest_hook_snap.or_else(|| self.current.as_ref().map(|c| c.snapshot.clone()));
+            self.flush_current(now_ms);
+            if let Some(snap) = next_snap {
+                self.current = Some(ActiveSegment {
+                    id: new_ulid(),
+                    snapshot: snap,
+                    start_at: now_ms,
+                    is_idle,
+                    in_meeting,
+                    total_ticks: 0,
+                    active_ticks: 0,
+                });
+            }
+        }
+
+        if let Some(cur) = &mut self.current {
+            cur.total_ticks = cur.total_ticks.saturating_add(1);
+            if idle_sec == 0 || in_meeting {
+                cur.active_ticks = cur.active_ticks.saturating_add(1);
+            }
+        }
+
+        // 4. Periodic or on-demand native screenshot capture (skipped when locked/idle or blacklisted).
+        let force_capture = self.control.capture_requested.swap(false, Ordering::SeqCst);
+        let due_capture = self.cfg.collector.enable_screenshots
+            && !is_idle
+            && !locked
+            && (now_ms - self.last_screenshot_ms
+                >= (self.cfg.collector.screenshot_interval_sec as i64) * 1000);
+
+        if (force_capture || due_capture) && !locked {
+            self.maybe_capture_screenshot(now_ms, force_capture);
+        }
+
+        // 5. Periodic system metrics sampling (CPU, RAM, network Rx/Tx).
+        if self.cfg.collector.enable_metrics
+            && (now_ms - self.last_metrics_ms >= (self.cfg.collector.metrics_interval_sec as i64) * 1000)
+        {
+            if let Some(sampler) = &self.metric_sampler {
+                match sampler.sample(&self.cfg.device.id, now_ms) {
+                    Ok(samples) if !samples.is_empty() => {
+                        if let Err(e) = self.store.record_metrics(&samples) {
+                            eprintln!("record metrics error: {}", e);
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e) => eprintln!("sample metrics error: {}", e),
+                }
+            }
+            self.last_metrics_ms = now_ms;
+        }
+    }
+
+    /// Finalizes the active window segment on switch or shutdown.
+    pub fn flush_current(&mut self, end_at: i64) {
+        let Some(seg) = self.current.take() else {
+            return;
+        };
+        let duration_ms = end_at - seg.start_at;
+        if duration_ms < self.cfg.collector.min_window_duration_ms && !seg.in_meeting {
+            return;
+        }
+        let activity_pct = if seg.total_ticks > 0 {
+            Some(((seg.active_ticks as f64 / seg.total_ticks as f64) * 100.0).round() as i32)
+        } else {
+            None
+        };
+
+        let mut ev = WindowEvent {
+            id: seg.id,
+            device_id: self.cfg.device.id.clone(),
+            start_at: seg.start_at,
+            end_at,
+            duration_ms,
+            process_name: seg.snapshot.process_name,
+            exe_path: seg.snapshot.exe_path,
+            window_title: seg.snapshot.window_title,
+            domain: seg.snapshot.domain,
+            url: seg.snapshot.url,
+            document: seg.snapshot.document,
+            is_idle: seg.is_idle,
+            in_meeting: seg.in_meeting,
+            activity_pct,
+            auto_tags: vec![],
+            metadata: None,
+        };
+
+        self.privacy.apply(&mut ev);
+        ev.auto_tags = self.autotag.evaluate(&ev);
+
+        if let Err(e) = self.store.record_window_event(&ev) {
+            eprintln!("record window_event error: {}", e);
+        }
+    }
+
+    fn maybe_capture_screenshot(&mut self, now_ms: i64, force: bool) {
+        if let Some(cur) = &self.current {
+            if !force
+                && self
+                    .privacy
+                    .should_skip_screenshot(&cur.snapshot.process_name, cur.snapshot.window_title.as_deref())
+            {
+                self.last_screenshot_ms = now_ms;
+                return;
+            }
+        }
+
+        let Some(capturer) = &self.capturer else {
+            return;
+        };
+        match capturer.capture_primary() {
+            Ok(frame) => {
+                let dhash = compute_rgba_dhash(frame.width, frame.height, &frame.rgba);
+                if !force {
+                    if let Some(prev) = self.last_dhash {
+                        if hamming_distance(prev, dhash) <= self.cfg.collector.dhash_dedup_threshold {
+                            // Screen unchanged: skip encoding and disk write!
+                            self.last_screenshot_ms = now_ms;
+                            return;
+                        }
+                    }
+                }
+                let asset_id = new_ulid();
+                let cur_ev_id = self.current.as_ref().map(|c| c.id.clone());
+                match self.store.save_screenshot_frame(
+                    &asset_id,
+                    &self.cfg.device.id,
+                    &frame,
+                    Some(format_dhash(dhash)),
+                    cur_ev_id,
+                    now_ms,
+                ) {
+                    Ok(_) => {
+                        self.last_dhash = Some(dhash);
+                        self.last_screenshot_ms = now_ms;
+                    }
+                    Err(e) => eprintln!("save screenshot error: {}", e),
+                }
+            }
+            Err(e) => {
+                eprintln!("capture screenshot error: {}", e);
+                self.last_screenshot_ms = now_ms;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::*;
+    use crate::core::model::{CapturedFrame, MetricSample};
+    use std::sync::atomic::{AtomicBool, AtomicU64};
+    use std::sync::mpsc;
+    use tempfile::tempdir;
+
+    struct MockWin;
+    impl WindowProvider for MockWin {
+        fn current_foreground(&self) -> Result<Option<ForegroundSnapshot>, String> {
+            Ok(None)
+        }
+    }
+
+    struct MockIdle {
+        idle: Arc<AtomicU64>,
+        meeting: Arc<AtomicBool>,
+    }
+    impl IdleAudioDetector for MockIdle {
+        fn system_idle_sec(&self) -> Result<u64, String> {
+            Ok(self.idle.load(Ordering::Relaxed))
+        }
+        fn is_in_meeting_or_media(&self) -> Result<bool, String> {
+            Ok(self.meeting.load(Ordering::Relaxed))
+        }
+        fn is_session_locked(&self) -> Result<bool, String> {
+            Ok(false)
+        }
+    }
+
+    struct MockCap {
+        val: Arc<AtomicU64>,
+    }
+    impl ScreenCapturer for MockCap {
+        fn capture_primary(&self) -> Result<CapturedFrame, String> {
+            let v = self.val.load(Ordering::Relaxed) as u8;
+            let mut rgba = vec![0u8; 18 * 16 * 4];
+            for y in 0..16usize {
+                for x in 0..18usize {
+                    let idx = (y * 18 + x) * 4;
+                    let c = ((x as u8).wrapping_mul(v.max(1))) % 255;
+                    rgba[idx] = c;
+                    rgba[idx + 1] = c;
+                    rgba[idx + 2] = c;
+                    rgba[idx + 3] = 255;
+                }
+            }
+            Ok(CapturedFrame { width: 18, height: 16, rgba })
+        }
+    }
+
+    struct MockMetrics;
+    impl MetricSampler for MockMetrics {
+        fn sample(&self, device_id: &str, ts_ms: i64) -> Result<Vec<MetricSample>, String> {
+            Ok(vec![MetricSample {
+                device_id: device_id.into(),
+                metric: "cpu.usage_pct".into(),
+                ts: ts_ms,
+                value: 22.5,
+                labels: None,
+            }])
+        }
+    }
+
+    #[test]
+    fn engine_handles_meeting_anti_false_idle_dhash_dedup_and_flash_filtering() {
+        let dir = tempdir().unwrap();
+        let store = Arc::new(LocalStore::open(dir.path().join("c.db"), dir.path().join("assets")).unwrap());
+        let control = Arc::new(CollectorControlState::default());
+        let idle = Arc::new(AtomicU64::new(0));
+        let meeting = Arc::new(AtomicBool::new(false));
+        let frame_seed = Arc::new(AtomicU64::new(10));
+
+        let cfg = Config {
+            device: DeviceConfig { id: "win-main".into(), name: "Mek-Host".into() },
+            server: ServerConfig {
+                base_url: "http://127.0.0.1:8780".into(),
+                auth_token: "t".into(),
+                connect_timeout_sec: 2,
+                request_timeout_sec: 5,
+                sync_interval_sec: 30,
+            },
+            local_control: LocalControlConfig { listen: "127.0.0.1:0".into() },
+            storage: StorageConfig {
+                data_dir: dir.path().to_string_lossy().into(),
+                db_path: dir.path().join("c.db").to_string_lossy().into(),
+                assets_dir: dir.path().join("assets").to_string_lossy().into(),
+            },
+            collector: CollectorConfig {
+                min_window_duration_ms: 500,
+                idle_threshold_sec: 60,
+                screenshot_interval_sec: 10,
+                metrics_interval_sec: 10,
+                enable_screenshots: true,
+                enable_metrics: true,
+                dhash_dedup_threshold: 3,
+            },
+            privacy: PrivacyConfig::default(),
+            rules: vec![],
+        };
+
+        let mut engine = CollectorEngine::new(
+            cfg,
+            store.clone(),
+            control,
+            Box::new(MockWin),
+            Box::new(MockIdle { idle: idle.clone(), meeting: meeting.clone() }),
+            Some(Box::new(MockCap { val: frame_seed.clone() })),
+            Some(Box::new(MockMetrics)),
+        )
+        .unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        let t0 = 1700000000000i64;
+
+        // Window 1: Code.exe for 20s -> triggers 1 screenshot (second at +10s skipped by dHash dedup!).
+        tx.send(ForegroundSnapshot {
+            process_name: "Code.exe".into(),
+            exe_path: None,
+            window_title: Some("engine.rs - everyday-keeper - Visual Studio Code".into()),
+            domain: None,
+            url: None,
+            document: None,
+        })
+        .unwrap();
+        engine.step(Some(&rx), t0);
+        engine.step(Some(&rx), t0 + 11_000); // static screen -> skipped by dHash!
+
+        // Flash window (< 500ms) -> should be discarded.
+        tx.send(ForegroundSnapshot {
+            process_name: "explorer.exe".into(),
+            exe_path: None,
+            window_title: Some("Task Switcher".into()),
+            domain: None,
+            url: None,
+            document: None,
+        })
+        .unwrap();
+        engine.step(Some(&rx), t0 + 20_000);
+
+        // Meeting active with idle_sec = 120 (> 60s threshold) -> must NOT be marked is_idle!
+        idle.store(120, Ordering::Relaxed);
+        meeting.store(true, Ordering::Relaxed);
+        tx.send(ForegroundSnapshot {
+            process_name: "Teams.exe".into(),
+            exe_path: None,
+            window_title: Some("Weekly Sync".into()),
+            domain: None,
+            url: None,
+            document: None,
+        })
+        .unwrap();
+        engine.step(Some(&rx), t0 + 20_200); // explorer.exe only lasted 200ms -> filtered!
+        engine.flush_current(t0 + 40_200);
+
+        let counts = store.counts().unwrap();
+        assert_eq!(counts.window_events, 2, "expected Code.exe + Teams.exe (explorer flash filtered)");
+        assert_eq!(counts.assets, 1, "expected 1 screenshot (second static frame skipped by dHash)");
+        assert!(counts.metric_samples >= 1);
+
+        let outbox = store.fetch_pending_outbox("window_event", 10).unwrap();
+        let ids: Vec<String> = outbox.into_iter().map(|i| i.entity_id).collect();
+        let evs = store.load_window_events(&ids).unwrap();
+        let teams = evs.iter().find(|e| e.process_name == "Teams.exe").unwrap();
+        assert!(teams.in_meeting);
+        assert!(!teams.is_idle, "meeting must suppress false idle detection");
+    }
+}

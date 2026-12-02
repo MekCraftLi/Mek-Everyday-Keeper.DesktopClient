@@ -1,6 +1,7 @@
 pub mod config;
 pub mod control;
 pub mod core;
+pub mod platform;
 pub mod storage;
 pub mod sync;
 
