@@ -1,0 +1,34 @@
+# Mek-Everyday-Keeper DesktopClient configuration example
+# Copy to config.local.toml before running.
+
+[device]
+id = "win-main"
+name = "Mek-Host"
+
+[server]
+base_url = "http://100.77.106.126:8780"
+auth_token = "change-me-to-a-strong-random-token"
+connect_timeout_sec = 5
+request_timeout_sec = 30
+sync_interval_sec = 30
+
+[local_control]
+listen = "127.0.0.1:8781"
+
+[storage]
+data_dir = "./data"
+db_path = "./data/keeper-local.db"
+assets_dir = "./data/assets"
+
+[collector]
+min_window_duration_ms = 500
+idle_threshold_sec = 300
+screenshot_interval_sec = 180
+metrics_interval_sec = 10
+enable_screenshots = true
+enable_metrics = true
+
+[privacy]
+redact_processes = ["KeePassXC.exe", "1Password.exe"]
+redact_title_patterns = ["(?i)password", "(?i)private browsing", "(?i)incognito"]
+skip_screenshot_processes = ["KeePassXC.exe", "1Password.exe"]
