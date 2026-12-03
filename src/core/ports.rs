@@ -24,3 +24,8 @@ pub trait ScreenCapturer: Send + Sync {
 pub trait MetricSampler: Send + Sync {
     fn sample(&self, device_id: &str, ts_ms: i64) -> Result<Vec<MetricSample>, String>;
 }
+
+/// OS-abstracted executable icon extractor (returns PNG bytes).
+pub trait AppIconExtractor: Send + Sync {
+    fn extract_png(&self, exe_path: &str) -> Option<Vec<u8>>;
+}

@@ -16,6 +16,7 @@ pub struct SyncReport {
     pub assets_synced: usize,
     pub assets_deduplicated: usize,
     pub metrics_synced: usize,
+    pub entities_synced: usize,
     pub errors: Vec<String>,
 }
 
@@ -65,6 +66,11 @@ impl SyncWorker {
 
         // 3. Sync metric_samples via watermark cursor (never stored in sync_outbox).
         if let Err(e) = self.sync_metrics(&mut report) {
+            report.errors.push(e);
+        }
+
+        // 4. Sync slow-changing entities (app_info + icons, contacts).
+        if let Err(e) = self.sync_entities(&mut report) {
             report.errors.push(e);
         }
 
@@ -246,6 +252,51 @@ impl SyncWorker {
             }
             Ok(resp) => Err(format!("ingest metrics HTTP {}", resp.status())),
             Err(e) => Err(format!("ingest metrics request error: {}", e)),
+        }
+    }
+
+    fn sync_entities(&self, report: &mut SyncReport) -> Result<(), String> {
+        let items = self.store.fetch_pending_outbox("entity", 100)?;
+        if items.is_empty() {
+            return Ok(());
+        }
+        let ids: Vec<String> = items.iter().map(|i| i.entity_id.clone()).collect();
+        let entities = self.store.load_entities(&ids)?;
+        if entities.is_empty() {
+            self.store.mark_outbox_synced(&ids, now_utc_ms())?;
+            return Ok(());
+        }
+
+        let payload = serde_json::json!({
+            "device_id": self.device.id,
+            "entities": entities,
+        });
+        let gz_bytes = gzip_json(&payload)?;
+        let url = format!("{}/api/v1/ingest/entities", self.base_url());
+        let now = now_utc_ms();
+        match self
+            .agent
+            .post(&url)
+            .set("Authorization", &self.auth_header())
+            .set("Content-Type", "application/json")
+            .set("Content-Encoding", "gzip")
+            .send_bytes(&gz_bytes)
+        {
+            Ok(resp) if resp.status() < 300 => {
+                self.store.mark_outbox_synced(&ids, now)?;
+                report.entities_synced += ids.len();
+                Ok(())
+            }
+            Ok(resp) => {
+                let msg = format!("ingest entities HTTP {}", resp.status());
+                let _ = self.store.mark_outbox_failed(&ids, &msg, now);
+                Err(msg)
+            }
+            Err(e) => {
+                let msg = format!("ingest entities request error: {}", e);
+                let _ = self.store.mark_outbox_failed(&ids, &msg, now);
+                Err(msg)
+            }
         }
     }
 }

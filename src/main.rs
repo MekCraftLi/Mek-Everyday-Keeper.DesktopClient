@@ -207,6 +207,9 @@ fn run_daemon(args: &[String]) -> Result<String, String> {
         platform.capturer,
         platform.metric_sampler,
     )?;
+    if let Some(extractor) = platform.icon_extractor {
+        engine.set_icon_extractor(extractor);
+    }
 
     let no_tray = args.iter().any(|a| a == "--no-tray");
     let no_away = args.iter().any(|a| a == "--no-away-prompt");

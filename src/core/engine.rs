@@ -3,10 +3,15 @@ use crate::control::server::CollectorControlState;
 use crate::core::autotag::AutoTagEngine;
 use crate::core::context::enrich_context;
 use crate::core::dhash::{compute_rgba_dhash, format_dhash, hamming_distance};
-use crate::core::model::{new_ulid, ForegroundSnapshot, WindowEvent};
-use crate::core::ports::{IdleAudioDetector, MetricSampler, ScreenCapturer, WindowProvider};
+use crate::core::model::{new_ulid, Entity, ForegroundSnapshot, WindowEvent};
+use crate::core::ports::{
+    AppIconExtractor, IdleAudioDetector, MetricSampler, ScreenCapturer, WindowProvider,
+};
 use crate::core::privacy::PrivacyFilter;
 use crate::storage::sqlite::LocalStore;
+use base64::Engine as _;
+use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::Receiver;
 use std::sync::Arc;
@@ -37,6 +42,8 @@ pub struct CollectorEngine {
     idle_detector: Box<dyn IdleAudioDetector>,
     capturer: Option<Box<dyn ScreenCapturer>>,
     metric_sampler: Option<Box<dyn MetricSampler>>,
+    icon_extractor: Option<Box<dyn AppIconExtractor>>,
+    seen_icons: HashSet<String>,
     away_tx: Option<std::sync::mpsc::Sender<AwayEvent>>,
     current: Option<ActiveSegment>,
     last_dhash: Option<u64>,
@@ -68,6 +75,8 @@ impl CollectorEngine {
             idle_detector,
             capturer,
             metric_sampler,
+            icon_extractor: None,
+            seen_icons: HashSet::new(),
             away_tx: None,
             current: None,
             last_dhash: None,
@@ -75,6 +84,10 @@ impl CollectorEngine {
             last_metrics_ms: 0,
             away_started_ms: None,
         })
+    }
+
+    pub fn set_icon_extractor(&mut self, extractor: Box<dyn AppIconExtractor>) {
+        self.icon_extractor = Some(extractor);
     }
 
     pub fn set_away_sender(&mut self, tx: std::sync::mpsc::Sender<AwayEvent>) {
@@ -148,6 +161,7 @@ impl CollectorEngine {
             let next_snap = latest_hook_snap.or_else(|| self.current.as_ref().map(|c| c.snapshot.clone()));
             self.flush_current(now_ms);
             if let Some(snap) = next_snap {
+                self.maybe_collect_app_icon(&snap, now_ms);
                 self.current = Some(ActiveSegment {
                     id: new_ulid(),
                     snapshot: snap,
@@ -237,6 +251,46 @@ impl CollectorEngine {
 
         if let Err(e) = self.store.record_window_event(&ev) {
             eprintln!("record window_event error: {}", e);
+        }
+    }
+
+    fn maybe_collect_app_icon(&mut self, snap: &ForegroundSnapshot, now_ms: i64) {
+        let Some(extractor) = &self.icon_extractor else {
+            return;
+        };
+        let Some(exe_path) = &snap.exe_path else {
+            return;
+        };
+        let key = snap.process_name.to_lowercase();
+        if self.seen_icons.contains(&key) {
+            return;
+        }
+        self.seen_icons.insert(key.clone());
+
+        let Some(png_bytes) = extractor.extract_png(exe_path) else {
+            return;
+        };
+
+        let mut hasher = Sha256::new();
+        hasher.update(&png_bytes);
+        let data_hash = hex::encode(hasher.finalize());
+        let icon_b64 = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
+
+        let ent = Entity {
+            id: new_ulid(),
+            kind: "app_info".to_string(),
+            device_id: self.cfg.device.id.clone(),
+            external_key: key,
+            data_hash,
+            data_json: serde_json::json!({
+                "process_name": snap.process_name,
+                "exe_path": exe_path,
+                "icon_data_url": format!("data:image/png;base64,{}", icon_b64),
+            }),
+            updated_at: now_ms,
+        };
+        if let Err(e) = self.store.record_entity(&ent) {
+            eprintln!("record app icon entity error: {}", e);
         }
     }
 
@@ -358,6 +412,13 @@ mod tests {
         }
     }
 
+    struct MockIconExtractor;
+    impl AppIconExtractor for MockIconExtractor {
+        fn extract_png(&self, _exe_path: &str) -> Option<Vec<u8>> {
+            Some(vec![0x89, b'P', b'N', b'G', 1, 2, 3, 4])
+        }
+    }
+
     #[test]
     fn engine_handles_meeting_anti_false_idle_dhash_dedup_and_flash_filtering() {
         let dir = tempdir().unwrap();
@@ -410,6 +471,7 @@ mod tests {
 
         let (away_tx, away_rx) = mpsc::channel();
         engine.set_away_sender(away_tx);
+        engine.set_icon_extractor(Box::new(MockIconExtractor));
 
         let (tx, rx) = mpsc::channel();
         let t0 = 1700000000000i64;
@@ -417,7 +479,7 @@ mod tests {
         // Window 1: Code.exe for 20s -> triggers 1 screenshot (second at +10s skipped by dHash dedup!).
         tx.send(ForegroundSnapshot {
             process_name: "Code.exe".into(),
-            exe_path: None,
+            exe_path: Some("C:\\Program Files\\Microsoft VS Code\\Code.exe".into()),
             window_title: Some("engine.rs - everyday-keeper - Visual Studio Code".into()),
             domain: None,
             url: None,
@@ -474,5 +536,15 @@ mod tests {
         engine.step(Some(&rx), t0 + 195_000);
         let away = away_rx.try_recv().expect("expected AwayEvent on return from idle");
         assert!(away.duration_sec >= 90);
+
+        // Verify app_info icon entity was stored and queued for sync.
+        let pending_entities = store.fetch_pending_outbox("entity", 10).unwrap();
+        assert_eq!(pending_entities.len(), 1);
+        let loaded_ents = store.load_entities(&[pending_entities[0].entity_id.clone()]).unwrap();
+        assert_eq!(loaded_ents[0].external_key, "code.exe");
+        assert!(loaded_ents[0].data_json["icon_data_url"]
+            .as_str()
+            .unwrap()
+            .starts_with("data:image/png;base64,"));
     }
 }

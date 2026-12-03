@@ -11,6 +11,10 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
     D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
 };
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_MODE_ROTATION, DXGI_MODE_ROTATION_ROTATE180, DXGI_MODE_ROTATION_ROTATE270,
+    DXGI_MODE_ROTATION_ROTATE90,
+};
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication,
     DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_NOT_FOUND, DXGI_ERROR_WAIT_TIMEOUT,
@@ -39,6 +43,28 @@ fn ensure_dpi_aware() {
     });
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScreenRotation {
+    Identity,
+    Rotate90,
+    Rotate180,
+    Rotate270,
+}
+
+impl From<DXGI_MODE_ROTATION> for ScreenRotation {
+    fn from(r: DXGI_MODE_ROTATION) -> Self {
+        if r == DXGI_MODE_ROTATION_ROTATE90 {
+            Self::Rotate90
+        } else if r == DXGI_MODE_ROTATION_ROTATE180 {
+            Self::Rotate180
+        } else if r == DXGI_MODE_ROTATION_ROTATE270 {
+            Self::Rotate270
+        } else {
+            Self::Identity
+        }
+    }
+}
+
 struct OutputRegion {
     left: i32,
     top: i32,
@@ -52,12 +78,14 @@ struct DxgiOutputState {
     context: ID3D11DeviceContext,
     duplication: IDXGIOutputDuplication,
     rect: RECT,
+    rotation: ScreenRotation,
     cached: Option<OutputRegion>,
 }
 
 // WindowsScreenCapturer captures the full virtual desktop across ALL attached monitors
-// via DXGI Desktop Duplication (caching static secondary displays on WAIT_TIMEOUT)
-// and transparently falls back to multi-monitor Win32 GDI BitBlt when needed.
+// via DXGI Desktop Duplication, automatically applies each output's DXGI_MODE_ROTATION
+// (so upside-down / portrait monitors are upright), caches static outputs on WAIT_TIMEOUT,
+// and falls back to virtual-screen Win32 GDI BitBlt when needed.
 pub struct WindowsScreenCapturer {
     outputs: Mutex<Option<Vec<DxgiOutputState>>>,
 }
@@ -100,7 +128,6 @@ impl WindowsScreenCapturer {
                     Err(_) => continue,
                 };
 
-                // First probe if this adapter has any desktop-attached outputs before creating a D3D11 device.
                 let mut attached_outputs = Vec::new();
                 let mut out_idx = 0u32;
                 loop {
@@ -112,7 +139,11 @@ impl WindowsScreenCapturer {
                     out_idx += 1;
                     if let Ok(desc) = output.GetDesc() {
                         if desc.AttachedToDesktop.as_bool() {
-                            attached_outputs.push((output, desc.DesktopCoordinates));
+                            attached_outputs.push((
+                                output,
+                                desc.DesktopCoordinates,
+                                ScreenRotation::from(desc.Rotation),
+                            ));
                         }
                     }
                 }
@@ -142,7 +173,7 @@ impl WindowsScreenCapturer {
                     continue;
                 };
 
-                for (output, rect) in attached_outputs {
+                for (output, rect, rotation) in attached_outputs {
                     let Ok(output1) = output.cast::<IDXGIOutput1>() else {
                         continue;
                     };
@@ -152,6 +183,7 @@ impl WindowsScreenCapturer {
                             context: context.clone(),
                             duplication,
                             rect,
+                            rotation,
                             cached: None,
                         });
                     }
@@ -192,7 +224,6 @@ impl WindowsScreenCapturer {
                             rgba: prev.rgba.clone(),
                         });
                     } else {
-                        // First capture before this monitor emitted a frame -> use GDI for this region.
                         let region = capture_gdi_rect(
                             out.rect.left,
                             out.rect.top,
@@ -246,11 +277,66 @@ enum OutputCaptureError {
     Fatal(String),
 }
 
+/// Rotates an unrotated DXGI framebuffer into upright desktop orientation.
+fn rotate_rgba(rot: ScreenRotation, src_w: u32, src_h: u32, src: Vec<u8>) -> (u32, u32, Vec<u8>) {
+    let sw = src_w as usize;
+    let sh = src_h as usize;
+    match rot {
+        ScreenRotation::Identity => (src_w, src_h, src),
+        ScreenRotation::Rotate180 => {
+            let mut dst = vec![0u8; sw * sh * 4];
+            for y in 0..sh {
+                let sy = sh - 1 - y;
+                for x in 0..sw {
+                    let sx = sw - 1 - x;
+                    let si = (sy * sw + sx) * 4;
+                    let di = (y * sw + x) * 4;
+                    dst[di..di + 4].copy_from_slice(&src[si..si + 4]);
+                }
+            }
+            (src_w, src_h, dst)
+        }
+        ScreenRotation::Rotate90 => {
+            // 90 deg clockwise: dst(x, y) comes from src(y, sh - 1 - x)
+            let dw = sh;
+            let dh = sw;
+            let mut dst = vec![0u8; dw * dh * 4];
+            for y in 0..dh {
+                for x in 0..dw {
+                    let sx = y;
+                    let sy = sh - 1 - x;
+                    let si = (sy * sw + sx) * 4;
+                    let di = (y * dw + x) * 4;
+                    dst[di..di + 4].copy_from_slice(&src[si..si + 4]);
+                }
+            }
+            (dw as u32, dh as u32, dst)
+        }
+        ScreenRotation::Rotate270 => {
+            // 270 deg clockwise (90 deg CCW): dst(x, y) comes from src(sw - 1 - y, x)
+            let dw = sh;
+            let dh = sw;
+            let mut dst = vec![0u8; dw * dh * 4];
+            for y in 0..dh {
+                for x in 0..dw {
+                    let sx = sw - 1 - y;
+                    let sy = x;
+                    let si = (sy * sw + sx) * 4;
+                    let di = (y * dw + x) * 4;
+                    dst[di..di + 4].copy_from_slice(&src[si..si + 4]);
+                }
+            }
+            (dw as u32, dh as u32, dst)
+        }
+    }
+}
+
 unsafe fn read_dxgi_texture(
     device: &ID3D11Device,
     context: &ID3D11DeviceContext,
     tex: &ID3D11Texture2D,
     rect: RECT,
+    rotation: ScreenRotation,
 ) -> Result<OutputRegion, String> {
     let mut desc = D3D11_TEXTURE2D_DESC::default();
     tex.GetDesc(&mut desc);
@@ -291,12 +377,14 @@ unsafe fn read_dxgi_texture(
     }
     context.Unmap(&staging, 0);
 
+    let (rot_w, rot_h, rot_rgba) = rotate_rgba(rotation, desc.Width, desc.Height, rgba);
+
     Ok(OutputRegion {
         left: rect.left,
         top: rect.top,
-        width: desc.Width,
-        height: desc.Height,
-        rgba,
+        width: rot_w,
+        height: rot_h,
+        rgba: rot_rgba,
     })
 }
 
@@ -324,7 +412,7 @@ fn capture_single_dxgi_output(out: &mut DxgiOutputState) -> Result<OutputRegion,
             let tex: ID3D11Texture2D = resource
                 .cast()
                 .map_err(|e| format!("cast ID3D11Texture2D: {}", e))?;
-            read_dxgi_texture(&out.device, &out.context, &tex, out.rect)
+            read_dxgi_texture(&out.device, &out.context, &tex, out.rect, out.rotation)
         })();
 
         let _ = out.duplication.ReleaseFrame();
@@ -432,7 +520,6 @@ fn stitch_outputs(regions: &[OutputRegion]) -> Result<CapturedFrame, String> {
     let total_w = (max_x - min_x).max(1) as usize;
     let total_h = (max_y - min_y).max(1) as usize;
     let mut canvas = vec![0u8; total_w * total_h * 4];
-    // Initialize opaque black background for any non-overlapping corners of asymmetric monitor setups.
     for px in canvas.chunks_exact_mut(4) {
         px[3] = 255;
     }
@@ -472,8 +559,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rotates_180_and_90_correctly() {
+        // 2x2 image: [R, G; B, W]
+        let src = vec![
+            255, 0, 0, 255, 0, 255, 0, 255, // row 0
+            0, 0, 255, 255, 255, 255, 255, 255, // row 1
+        ];
+        let (w180, h180, r180) = rotate_rgba(ScreenRotation::Rotate180, 2, 2, src.clone());
+        assert_eq!((w180, h180), (2, 2));
+        // Expected 180: [W, B; G, R]
+        assert_eq!(&r180[0..4], &[255, 255, 255, 255]);
+        assert_eq!(&r180[12..16], &[255, 0, 0, 255]);
+
+        let (w90, h90, r90) = rotate_rgba(ScreenRotation::Rotate90, 2, 2, src);
+        assert_eq!((w90, h90), (2, 2));
+        // Expected 90 CW: [B, R; W, G]
+        assert_eq!(&r90[0..4], &[0, 0, 255, 255]);
+        assert_eq!(&r90[4..8], &[255, 0, 0, 255]);
+    }
+
+    #[test]
     fn stitches_multi_monitor_with_negative_coordinates() {
-        // Left secondary monitor: [-4, 1, 0, 3] (4x2), red
         let left_mon = OutputRegion {
             left: -4,
             top: 1,
@@ -481,7 +587,6 @@ mod tests {
             height: 2,
             rgba: [255, 0, 0, 255].repeat(8),
         };
-        // Primary monitor: [0, 0, 6, 4] (6x4), blue
         let right_mon = OutputRegion {
             left: 0,
             top: 0,
@@ -493,13 +598,9 @@ mod tests {
         let stitched = stitch_outputs(&[left_mon, right_mon]).unwrap();
         assert_eq!(stitched.width, 10);
         assert_eq!(stitched.height, 4);
-
-        // Top-left corner (0,0) belongs to non-overlapping gap -> opaque black.
         assert_eq!(&stitched.rgba[0..4], &[0, 0, 0, 255]);
-        // Pixel (0, 1) belongs to left monitor -> red.
         let p_left = (1 * 10 + 0) * 4;
         assert_eq!(&stitched.rgba[p_left..p_left + 4], &[255, 0, 0, 255]);
-        // Pixel (4, 0) belongs to primary monitor -> blue.
         let p_right = (0 * 10 + 4) * 4;
         assert_eq!(&stitched.rgba[p_right..p_right + 4], &[0, 0, 255, 255]);
     }

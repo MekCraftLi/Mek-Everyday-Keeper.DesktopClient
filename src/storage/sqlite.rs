@@ -1,4 +1,4 @@
-use crate::core::model::{Asset, CapturedFrame, MetricSample, Session, WindowEvent};
+use crate::core::model::{Asset, CapturedFrame, Entity, MetricSample, Session, WindowEvent};
 use chrono::{TimeZone, Utc};
 use image::{ImageFormat, RgbaImage};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -119,6 +119,17 @@ impl LocalStore {
                 updated_at  INTEGER NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_outbox_status ON sync_outbox(status, id);
+
+            CREATE TABLE IF NOT EXISTS entities (
+                id           TEXT PRIMARY KEY,
+                kind         TEXT NOT NULL,
+                device_id    TEXT NOT NULL,
+                external_key TEXT NOT NULL,
+                data_hash    TEXT NOT NULL,
+                data_json    TEXT NOT NULL,
+                updated_at   INTEGER NOT NULL,
+                UNIQUE (kind, device_id, external_key)
+            );
 
             CREATE TABLE IF NOT EXISTS sync_cursors (
                 key   TEXT PRIMARY KEY,
@@ -625,6 +636,96 @@ impl LocalStore {
         )
         .map_err(|e| e.to_string())?;
         Ok(())
+    }
+
+    /// Upserts a slow-changing entity snapshot (e.g. app_info with icon) and enqueues sync
+    /// only when data_hash actually changes.
+    pub fn record_entity(&self, ent: &Entity) -> Result<bool, String> {
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+
+        let existing_hash: Option<(String, String)> = tx
+            .query_row(
+                "SELECT id, data_hash FROM entities WHERE kind = ?1 AND device_id = ?2 AND external_key = ?3",
+                params![ent.kind, ent.device_id, ent.external_key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+
+        if let Some((_, ref h)) = existing_hash {
+            if h == &ent.data_hash {
+                return Ok(false);
+            }
+        }
+
+        let target_id = existing_hash
+            .as_ref()
+            .map(|(id, _)| id.clone())
+            .unwrap_or_else(|| ent.id.clone());
+        let data_json = serde_json::to_string(&ent.data_json).map_err(|e| e.to_string())?;
+
+        tx.execute(
+            "INSERT INTO entities (id, kind, device_id, external_key, data_hash, data_json, updated_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7)
+             ON CONFLICT(kind, device_id, external_key) DO UPDATE SET
+                 data_hash = excluded.data_hash,
+                 data_json = excluded.data_json,
+                 updated_at = excluded.updated_at",
+            params![
+                target_id,
+                ent.kind,
+                ent.device_id,
+                ent.external_key,
+                ent.data_hash,
+                data_json,
+                ent.updated_at
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+
+        tx.execute(
+            "INSERT INTO sync_outbox (entity_type, entity_id, status, retry_count, updated_at)
+             VALUES ('entity', ?1, 0, 0, ?2)
+             ON CONFLICT(entity_id) DO UPDATE SET status = 0, updated_at = excluded.updated_at",
+            params![target_id, ent.updated_at],
+        )
+        .map_err(|e| e.to_string())?;
+
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(true)
+    }
+
+    pub fn load_entities(&self, ids: &[String]) -> Result<Vec<Entity>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut out = Vec::with_capacity(ids.len());
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, kind, device_id, external_key, data_hash, data_json, updated_at
+                 FROM entities WHERE id = ?1",
+            )
+            .map_err(|e| e.to_string())?;
+        for id in ids {
+            let opt = stmt
+                .query_row(params![id], |r| {
+                    let raw: String = r.get(5)?;
+                    Ok(Entity {
+                        id: r.get(0)?,
+                        kind: r.get(1)?,
+                        device_id: r.get(2)?,
+                        external_key: r.get(3)?,
+                        data_hash: r.get(4)?,
+                        data_json: serde_json::from_str(&raw).unwrap_or(serde_json::Value::Null),
+                        updated_at: r.get(6)?,
+                    })
+                })
+                .optional()
+                .map_err(|e| e.to_string())?;
+            if let Some(ent) = opt {
+                out.push(ent);
+            }
+        }
+        Ok(out)
     }
 
     pub fn counts(&self) -> Result<LocalCounts, String> {

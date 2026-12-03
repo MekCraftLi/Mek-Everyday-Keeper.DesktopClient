@@ -95,6 +95,17 @@ pub struct Session {
     pub source: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Entity {
+    pub id: String,
+    pub kind: String,
+    pub device_id: String,
+    pub external_key: String,
+    pub data_hash: String,
+    pub data_json: serde_json::Value,
+    pub updated_at: i64,
+}
+
 /// Raw foreground window snapshot emitted by OS native window hook.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForegroundSnapshot {
