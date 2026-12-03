@@ -14,7 +14,7 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication,
     DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_NOT_FOUND, DXGI_ERROR_WAIT_TIMEOUT,
-    DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTPUT_DESC,
+    DXGI_OUTDUPL_FRAME_INFO,
 };
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
@@ -110,9 +110,10 @@ impl WindowsScreenCapturer {
                         Err(_) => break,
                     };
                     out_idx += 1;
-                    let mut desc = DXGI_OUTPUT_DESC::default();
-                    if output.GetDesc(&mut desc).is_ok() && desc.AttachedToDesktop.as_bool() {
-                        attached_outputs.push((output, desc.DesktopCoordinates));
+                    if let Ok(desc) = output.GetDesc() {
+                        if desc.AttachedToDesktop.as_bool() {
+                            attached_outputs.push((output, desc.DesktopCoordinates));
+                        }
                     }
                 }
 
