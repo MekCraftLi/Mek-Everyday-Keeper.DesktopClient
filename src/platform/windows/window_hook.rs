@@ -6,15 +6,16 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
 use windows::core::PWSTR;
-use windows::Win32::Foundation::{CloseHandle, HWND};
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM};
+use windows::core::BOOL;
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetForegroundWindow, GetMessageW, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, TranslateMessage, EVENT_OBJECT_NAMECHANGE, EVENT_SYSTEM_FOREGROUND,
-    MSG, OBJID_WINDOW, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+    DispatchMessageW, EnumChildWindows, GetForegroundWindow, GetMessageW, GetWindowTextLengthW,
+    GetWindowTextW, GetWindowThreadProcessId, TranslateMessage, EVENT_OBJECT_NAMECHANGE,
+    EVENT_SYSTEM_FOREGROUND, MSG, OBJID_WINDOW, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
 };
 
 static HOOK_SENDER: OnceLock<Mutex<Option<Sender<ForegroundSnapshot>>>> = OnceLock::new();
@@ -139,7 +140,18 @@ pub fn snapshot_from_hwnd(hwnd: HWND) -> Option<ForegroundSnapshot> {
             None
         };
 
-        let exe_path = query_process_path(pid);
+        let mut exe_path = query_process_path(pid);
+        if exe_path
+            .as_deref()
+            .map(|p| p.to_ascii_lowercase().ends_with("applicationframehost.exe"))
+            .unwrap_or(false)
+        {
+            if let Some(child_pid) = find_uwp_child_pid(hwnd, pid) {
+                if let Some(child_exe) = query_process_path(child_pid) {
+                    exe_path = Some(child_exe);
+                }
+            }
+        }
         let process_name = exe_path
             .as_deref()
             .and_then(|p| Path::new(p).file_name())
@@ -176,4 +188,33 @@ unsafe fn query_process_path(pid: u32) -> Option<String> {
     } else {
         None
     }
+}
+
+struct ChildPidSearch {
+    host_pid: u32,
+    found_pid: Option<u32>,
+}
+
+unsafe extern "system" fn enum_child_pid_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let state = &mut *(lparam.0 as *mut ChildPidSearch);
+    let mut pid: u32 = 0;
+    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    if pid != 0 && pid != state.host_pid {
+        state.found_pid = Some(pid);
+        return BOOL(0);
+    }
+    BOOL(1)
+}
+
+unsafe fn find_uwp_child_pid(parent: HWND, host_pid: u32) -> Option<u32> {
+    let mut state = ChildPidSearch {
+        host_pid,
+        found_pid: None,
+    };
+    let _ = EnumChildWindows(
+        parent,
+        Some(enum_child_pid_proc),
+        LPARAM(&mut state as *mut ChildPidSearch as isize),
+    );
+    state.found_pid
 }

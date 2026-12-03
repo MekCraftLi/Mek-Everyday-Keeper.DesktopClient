@@ -11,7 +11,7 @@ use crate::core::privacy::PrivacyFilter;
 use crate::storage::sqlite::LocalStore;
 use base64::Engine as _;
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::Receiver;
 use std::sync::Arc;
@@ -44,6 +44,7 @@ pub struct CollectorEngine {
     metric_sampler: Option<Box<dyn MetricSampler>>,
     icon_extractor: Option<Box<dyn AppIconExtractor>>,
     seen_icons: HashSet<String>,
+    icon_failures: HashMap<String, u8>,
     away_tx: Option<std::sync::mpsc::Sender<AwayEvent>>,
     current: Option<ActiveSegment>,
     last_dhash: Option<u64>,
@@ -77,6 +78,7 @@ impl CollectorEngine {
             metric_sampler,
             icon_extractor: None,
             seen_icons: HashSet::new(),
+            icon_failures: HashMap::new(),
             away_tx: None,
             current: None,
             last_dhash: None,
@@ -88,6 +90,33 @@ impl CollectorEngine {
 
     pub fn set_icon_extractor(&mut self, extractor: Box<dyn AppIconExtractor>) {
         self.icon_extractor = Some(extractor);
+        if let Ok(keys) = self.store.list_entity_keys("app_info", &self.cfg.device.id) {
+            for k in keys {
+                self.seen_icons.insert(k.to_lowercase());
+            }
+        }
+    }
+
+    /// Extracts icons for any historical processes recorded in local SQLite that
+    /// have not yet been collected as `app_info` entities.
+    pub fn backfill_missing_app_icons(&mut self, now_ms: i64) -> usize {
+        if self.icon_extractor.is_none() {
+            return 0;
+        }
+        let Ok(exes) = self.store.list_distinct_window_exes() else {
+            return 0;
+        };
+        let mut count = 0usize;
+        for (process_name, exe_path) in exes {
+            let key = process_name.to_lowercase();
+            if self.seen_icons.contains(&key) {
+                continue;
+            }
+            if self.collect_icon_for(&process_name, &exe_path, now_ms) {
+                count += 1;
+            }
+        }
+        count
     }
 
     pub fn set_away_sender(&mut self, tx: std::sync::mpsc::Sender<AwayEvent>) {
@@ -255,20 +284,28 @@ impl CollectorEngine {
     }
 
     fn maybe_collect_app_icon(&mut self, snap: &ForegroundSnapshot, now_ms: i64) {
-        let Some(extractor) = &self.icon_extractor else {
-            return;
-        };
         let Some(exe_path) = &snap.exe_path else {
             return;
         };
-        let key = snap.process_name.to_lowercase();
+        self.collect_icon_for(&snap.process_name, exe_path, now_ms);
+    }
+
+    fn collect_icon_for(&mut self, process_name: &str, exe_path: &str, now_ms: i64) -> bool {
+        let Some(extractor) = &self.icon_extractor else {
+            return false;
+        };
+        let key = process_name.to_lowercase();
         if self.seen_icons.contains(&key) {
-            return;
+            return false;
         }
-        self.seen_icons.insert(key.clone());
+        if self.icon_failures.get(&key).copied().unwrap_or(0) >= 3 {
+            return false;
+        }
 
         let Some(png_bytes) = extractor.extract_png(exe_path) else {
-            return;
+            let n = self.icon_failures.entry(key).or_insert(0);
+            *n = n.saturating_add(1);
+            return false;
         };
 
         let mut hasher = Sha256::new();
@@ -280,17 +317,25 @@ impl CollectorEngine {
             id: new_ulid(),
             kind: "app_info".to_string(),
             device_id: self.cfg.device.id.clone(),
-            external_key: key,
+            external_key: key.clone(),
             data_hash,
             data_json: serde_json::json!({
-                "process_name": snap.process_name,
+                "process_name": process_name,
                 "exe_path": exe_path,
                 "icon_data_url": format!("data:image/png;base64,{}", icon_b64),
             }),
             updated_at: now_ms,
         };
-        if let Err(e) = self.store.record_entity(&ent) {
-            eprintln!("record app icon entity error: {}", e);
+        match self.store.record_entity(&ent) {
+            Ok(_) => {
+                self.seen_icons.insert(key.clone());
+                self.icon_failures.remove(&key);
+                true
+            }
+            Err(e) => {
+                eprintln!("record app icon entity error: {}", e);
+                false
+            }
         }
     }
 

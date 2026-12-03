@@ -696,6 +696,41 @@ impl LocalStore {
         Ok(true)
     }
 
+    pub fn list_entity_keys(&self, kind: &str, device_id: &str) -> Result<Vec<String>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare("SELECT external_key FROM entities WHERE kind = ?1 AND device_id = ?2")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![kind, device_id], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        let mut keys = Vec::new();
+        for r in rows {
+            keys.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(keys)
+    }
+
+    pub fn list_distinct_window_exes(&self) -> Result<Vec<(String, String)>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT process_name, MIN(exe_path)
+                 FROM window_events
+                 WHERE exe_path IS NOT NULL AND exe_path != ''
+                 GROUP BY LOWER(process_name)",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
     pub fn load_entities(&self, ids: &[String]) -> Result<Vec<Entity>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let mut out = Vec::with_capacity(ids.len());

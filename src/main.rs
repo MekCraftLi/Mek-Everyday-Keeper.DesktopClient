@@ -209,6 +209,10 @@ fn run_daemon(args: &[String]) -> Result<String, String> {
     )?;
     if let Some(extractor) = platform.icon_extractor {
         engine.set_icon_extractor(extractor);
+        let backfilled = engine.backfill_missing_app_icons(now_utc_ms());
+        if backfilled > 0 {
+            eprintln!("backfilled {} historical app icons", backfilled);
+        }
     }
 
     let no_tray = args.iter().any(|a| a == "--no-tray");
