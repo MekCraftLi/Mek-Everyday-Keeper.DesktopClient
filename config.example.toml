@@ -26,6 +26,7 @@ idle_threshold_sec = 300
 screenshot_interval_sec = 180
 metrics_interval_sec = 10
 enable_screenshots = true
+enable_hourly_webcam = true
 enable_metrics = true
 enable_tray = true
 enable_away_prompt = true

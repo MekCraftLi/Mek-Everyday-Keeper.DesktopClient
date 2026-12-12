@@ -124,3 +124,18 @@ pub struct CapturedFrame {
     pub height: u32,
     pub rgba: Vec<u8>,
 }
+
+/// Discovered camera device descriptor.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CameraInfo {
+    pub id: String,
+    pub name: String,
+}
+
+/// Captured camera photo frame with device metadata.
+#[derive(Debug, Clone)]
+pub struct CapturedCameraFrame {
+    pub camera_id: String,
+    pub camera_name: String,
+    pub frame: CapturedFrame,
+}

@@ -6,7 +6,8 @@ use crate::control::server::CollectorControlState;
 use crate::core::engine::AwayEvent;
 use crate::core::model::ForegroundSnapshot;
 use crate::core::ports::{
-    AppIconExtractor, IdleAudioDetector, MetricSampler, ScreenCapturer, WindowProvider,
+    AppIconExtractor, IdleAudioDetector, MetricSampler, ScreenCapturer, WebcamCapturer,
+    WindowProvider,
 };
 use crate::storage::sqlite::LocalStore;
 use crate::sync::worker::SyncWorker;
@@ -17,6 +18,7 @@ pub struct NativePlatform {
     pub window_provider: Box<dyn WindowProvider>,
     pub idle_detector: Box<dyn IdleAudioDetector>,
     pub capturer: Option<Box<dyn ScreenCapturer>>,
+    pub webcam_capturer: Option<Arc<dyn WebcamCapturer>>,
     pub metric_sampler: Option<Box<dyn MetricSampler>>,
     pub icon_extractor: Option<Box<dyn AppIconExtractor>>,
     pub hook_rx: Option<Receiver<ForegroundSnapshot>>,
@@ -29,6 +31,7 @@ pub fn init_native_platform() -> NativePlatform {
         window_provider: Box::new(provider),
         idle_detector: Box::new(windows::idle_audio::WindowsIdleAudioDetector),
         capturer: Some(Box::new(windows::capture::WindowsScreenCapturer::new())),
+        webcam_capturer: Some(Arc::new(windows::webcam::WindowsWebcamCapturer)),
         metric_sampler: Some(Box::new(metrics::SysinfoMetricSampler::new())),
         icon_extractor: Some(Box::new(windows::icon::WindowsAppIconExtractor)),
         hook_rx: Some(hook_rx),
@@ -54,6 +57,7 @@ pub fn init_native_platform() -> NativePlatform {
         window_provider: Box::new(NoopWindow),
         idle_detector: Box::new(NoopIdle),
         capturer: None,
+        webcam_capturer: None,
         metric_sampler: Some(Box::new(metrics::SysinfoMetricSampler::new())),
         icon_extractor: None,
         hook_rx: None,

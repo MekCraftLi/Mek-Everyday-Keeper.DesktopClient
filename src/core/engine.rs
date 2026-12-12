@@ -5,14 +5,16 @@ use crate::core::context::enrich_context;
 use crate::core::dhash::{compute_rgba_dhash, format_dhash, hamming_distance};
 use crate::core::model::{new_ulid, Entity, ForegroundSnapshot, WindowEvent};
 use crate::core::ports::{
-    AppIconExtractor, IdleAudioDetector, MetricSampler, ScreenCapturer, WindowProvider,
+    AppIconExtractor, IdleAudioDetector, MetricSampler, ScreenCapturer, WebcamCapturer,
+    WindowProvider,
 };
 use crate::core::privacy::PrivacyFilter;
 use crate::storage::sqlite::LocalStore;
 use base64::Engine as _;
+use chrono::{Local, TimeZone, Timelike};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 
@@ -41,6 +43,9 @@ pub struct CollectorEngine {
     window_provider: Box<dyn WindowProvider>,
     idle_detector: Box<dyn IdleAudioDetector>,
     capturer: Option<Box<dyn ScreenCapturer>>,
+    webcam_capturer: Option<Arc<dyn WebcamCapturer>>,
+    webcam_in_progress: Arc<AtomicBool>,
+    last_webcam_hour: Option<i64>,
     metric_sampler: Option<Box<dyn MetricSampler>>,
     icon_extractor: Option<Box<dyn AppIconExtractor>>,
     seen_icons: HashSet<String>,
@@ -75,6 +80,9 @@ impl CollectorEngine {
             window_provider,
             idle_detector,
             capturer,
+            webcam_capturer: None,
+            webcam_in_progress: Arc::new(AtomicBool::new(false)),
+            last_webcam_hour: None,
             metric_sampler,
             icon_extractor: None,
             seen_icons: HashSet::new(),
@@ -121,6 +129,10 @@ impl CollectorEngine {
 
     pub fn set_away_sender(&mut self, tx: std::sync::mpsc::Sender<AwayEvent>) {
         self.away_tx = Some(tx);
+    }
+
+    pub fn set_webcam_capturer(&mut self, capturer: Arc<dyn WebcamCapturer>) {
+        self.webcam_capturer = Some(capturer);
     }
 
     /// Processes any queued push window events from OS hooks, then executes one 1Hz tick
@@ -220,6 +232,31 @@ impl CollectorEngine {
 
         if (force_capture || due_capture) && !locked {
             self.maybe_capture_screenshot(now_ms, force_capture);
+        }
+
+        // 4b. Top-of-the-hour (or manual) multi-camera photo capture across all available cameras.
+        let force_webcam = self.control.webcam_requested.swap(false, Ordering::SeqCst);
+        let due_hourly_webcam = if self.cfg.collector.enable_hourly_webcam && self.webcam_capturer.is_some() {
+            let (hour_bucket, minute) = local_hour_bucket(now_ms);
+            match self.last_webcam_hour {
+                None => {
+                    self.last_webcam_hour = Some(hour_bucket);
+                    false
+                }
+                Some(prev_hour) if hour_bucket != prev_hour => {
+                    self.last_webcam_hour = Some(hour_bucket);
+                    // Fire at top of the hour (0..=2 min tolerance for brief wake/lag);
+                    // skip missed hours if the machine slept past the hour boundary and woke mid-hour.
+                    minute <= 2
+                }
+                Some(_) => false,
+            }
+        } else {
+            false
+        };
+
+        if force_webcam || due_hourly_webcam {
+            self.trigger_webcam_capture(now_ms, if force_webcam { "manual" } else { "hourly" });
         }
 
         // 5. Periodic system metrics sampling (CPU, RAM, network Rx/Tx).
@@ -389,6 +426,85 @@ impl CollectorEngine {
             }
         }
     }
+
+    fn trigger_webcam_capture(&self, now_ms: i64, trigger: &'static str) {
+        let Some(capturer) = self.webcam_capturer.clone() else {
+            return;
+        };
+        if self
+            .webcam_in_progress
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        let in_progress = self.webcam_in_progress.clone();
+        let store = self.store.clone();
+        let device_id = self.cfg.device.id.clone();
+        let cur_ev_id = self.current.as_ref().map(|c| c.id.clone());
+
+        std::thread::spawn(move || {
+            struct ResetGuard(Arc<AtomicBool>);
+            impl Drop for ResetGuard {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::SeqCst);
+                }
+            }
+            let _guard = ResetGuard(in_progress);
+
+            let results = capturer.capture_all();
+            if results.is_empty() {
+                eprintln!("webcam capture ({}): no available cameras found", trigger);
+                return;
+            }
+            let mut saved = 0usize;
+            for res in results {
+                match res {
+                    Ok(cam) => {
+                        let dhash = compute_rgba_dhash(
+                            cam.frame.width,
+                            cam.frame.height,
+                            &cam.frame.rgba,
+                        );
+                        let asset_id = new_ulid();
+                        let meta = serde_json::json!({
+                            "source": "webcam",
+                            "trigger": trigger,
+                            "camera_name": cam.camera_name,
+                            "camera_id": cam.camera_id,
+                        });
+                        match store.save_camera_photo_frame(
+                            &asset_id,
+                            &device_id,
+                            &cam.frame,
+                            Some(format_dhash(dhash)),
+                            cur_ev_id.clone(),
+                            now_ms,
+                            Some(meta),
+                        ) {
+                            Ok(_) => saved += 1,
+                            Err(e) => eprintln!(
+                                "save webcam photo error ({}): {}",
+                                cam.camera_name, e
+                            ),
+                        }
+                    }
+                    Err(e) => eprintln!("webcam capture ({}) skip/error: {}", trigger, e),
+                }
+            }
+            eprintln!("webcam capture ({}): saved {} photo(s)", trigger, saved);
+        });
+    }
+}
+
+fn local_hour_bucket(now_ms: i64) -> (i64, u32) {
+    let dt = Local
+        .timestamp_millis_opt(now_ms)
+        .single()
+        .unwrap_or_else(Local::now);
+    let offset_ms = (dt.offset().local_minus_utc() as i64) * 1000;
+    let local_hour = (now_ms + offset_ms).div_euclid(3_600_000);
+    (local_hour, dt.minute())
 }
 
 #[cfg(test)]
@@ -494,6 +610,7 @@ mod tests {
                 screenshot_interval_sec: 10,
                 metrics_interval_sec: 10,
                 enable_screenshots: true,
+                enable_hourly_webcam: true,
                 enable_metrics: true,
                 dhash_dedup_threshold: 3,
                 enable_tray: false,
@@ -591,5 +708,148 @@ mod tests {
             .as_str()
             .unwrap()
             .starts_with("data:image/png;base64,"));
+    }
+
+    #[test]
+    fn hourly_webcam_captures_all_cameras_at_top_of_hour_and_manual_trigger() {
+        use crate::core::model::{CameraInfo, CapturedCameraFrame};
+
+        struct MockWebcam;
+        impl WebcamCapturer for MockWebcam {
+            fn list_cameras(&self) -> Result<Vec<CameraInfo>, String> {
+                Ok(vec![
+                    CameraInfo { id: "cam-a".into(), name: "Built-in Camera".into() },
+                    CameraInfo { id: "cam-b".into(), name: "USB Webcam".into() },
+                ])
+            }
+            fn capture_all(&self) -> Vec<Result<CapturedCameraFrame, String>> {
+                let mk = |seed: u8| {
+                    let mut rgba = vec![0u8; 18 * 16 * 4];
+                    for y in 0..16usize {
+                        for x in 0..18usize {
+                            let i = (y * 18 + x) * 4;
+                            rgba[i] = ((x as u8).wrapping_mul(11)).wrapping_add(seed);
+                            rgba[i + 1] = ((y as u8).wrapping_mul(13)).wrapping_add(seed);
+                            rgba[i + 2] = seed;
+                            rgba[i + 3] = 255;
+                        }
+                    }
+                    CapturedFrame { width: 18, height: 16, rgba }
+                };
+                vec![
+                    Ok(CapturedCameraFrame {
+                        camera_id: "cam-a".into(),
+                        camera_name: "Built-in Camera".into(),
+                        frame: mk(30),
+                    }),
+                    Err("virtual cam offline".into()),
+                    Ok(CapturedCameraFrame {
+                        camera_id: "cam-b".into(),
+                        camera_name: "USB Webcam".into(),
+                        frame: mk(90),
+                    }),
+                ]
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let store = Arc::new(
+            LocalStore::open(dir.path().join("wc.db"), dir.path().join("assets")).unwrap(),
+        );
+        let control = Arc::new(CollectorControlState::default());
+        let idle = Arc::new(AtomicU64::new(0));
+        let meeting = Arc::new(AtomicBool::new(false));
+        let cfg = Config {
+            device: DeviceConfig { id: "win-main".into(), name: "Mek-Host".into() },
+            server: ServerConfig {
+                base_url: "http://127.0.0.1:8780".into(),
+                auth_token: "t".into(),
+                connect_timeout_sec: 2,
+                request_timeout_sec: 5,
+                sync_interval_sec: 30,
+            },
+            local_control: LocalControlConfig { listen: "127.0.0.1:0".into() },
+            storage: StorageConfig {
+                data_dir: dir.path().to_string_lossy().into(),
+                db_path: dir.path().join("wc.db").to_string_lossy().into(),
+                assets_dir: dir.path().join("assets").to_string_lossy().into(),
+            },
+            collector: CollectorConfig {
+                min_window_duration_ms: 500,
+                idle_threshold_sec: 60,
+                screenshot_interval_sec: 3600,
+                metrics_interval_sec: 3600,
+                enable_screenshots: false,
+                enable_hourly_webcam: true,
+                enable_metrics: false,
+                dhash_dedup_threshold: 3,
+                enable_tray: false,
+                enable_away_prompt: false,
+            },
+            privacy: PrivacyConfig::default(),
+            rules: vec![],
+        };
+
+        let mut engine = CollectorEngine::new(
+            cfg,
+            store.clone(),
+            control.clone(),
+            Box::new(MockWin),
+            Box::new(MockIdle { idle, meeting }),
+            None,
+            None,
+        )
+        .unwrap();
+        engine.set_webcam_capturer(Arc::new(MockWebcam));
+
+        // Pick an exact local-hour boundary (e.g. next exact hour after 1700000000000).
+        let base_hour_ms = ((1_700_000_000_000i64 / 3_600_000) + 1) * 3_600_000;
+        let (_, min_at_boundary) = local_hour_bucket(base_hour_ms);
+        let top_of_hour_ms = base_hour_ms - (min_at_boundary as i64) * 60_000;
+
+        // 1. Mid-hour startup (10s before top of hour) -> must NOT capture immediately.
+        engine.step(None, top_of_hour_ms - 10_000);
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        assert_eq!(store.counts().unwrap().assets, 0);
+
+        // 2. Cross into exact top of the hour -> must capture both working cameras (2 photos).
+        engine.step(None, top_of_hour_ms);
+        for _ in 0..30 {
+            if store.counts().unwrap().assets >= 2 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(store.counts().unwrap().assets, 2);
+
+        // 3. Subsequent ticks in the same hour -> must NOT re-trigger.
+        engine.step(None, top_of_hour_ms + 30_000);
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        assert_eq!(store.counts().unwrap().assets, 2);
+
+        // 4. Jump 2h15m ahead (simulating sleep past top-of-hour, waking mid-hour) -> must NOT trigger.
+        engine.step(None, top_of_hour_ms + 2 * 3_600_000 + 15 * 60_000);
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        assert_eq!(store.counts().unwrap().assets, 2);
+
+        // 5. Manual trigger mid-hour -> must capture both cameras immediately (+2 = 4 total).
+        control.webcam_requested.store(true, Ordering::SeqCst);
+        engine.step(None, top_of_hour_ms + 2 * 3_600_000 + 16 * 60_000);
+        for _ in 0..30 {
+            if store.counts().unwrap().assets >= 4 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(store.counts().unwrap().assets, 4);
+
+        // Verify stored asset kind, mime, and camera metadata.
+        let outbox = store.fetch_pending_outbox("asset", 10).unwrap();
+        assert_eq!(outbox.len(), 4);
+        let first = store.load_asset(&outbox[0].entity_id).unwrap().unwrap();
+        assert_eq!(first.kind, "photo");
+        assert_eq!(first.mime_type, "image/jpeg");
+        assert_eq!(first.metadata.as_ref().unwrap()["source"], "webcam");
+        assert_eq!(first.metadata.as_ref().unwrap()["trigger"], "hourly");
     }
 }

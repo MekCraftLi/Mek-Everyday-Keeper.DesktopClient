@@ -1,4 +1,6 @@
-use crate::core::model::{CapturedFrame, ForegroundSnapshot, MetricSample};
+use crate::core::model::{
+    CameraInfo, CapturedCameraFrame, CapturedFrame, ForegroundSnapshot, MetricSample,
+};
 
 /// OS-abstracted foreground window observer.
 pub trait WindowProvider: Send + Sync {
@@ -28,4 +30,12 @@ pub trait MetricSampler: Send + Sync {
 /// OS-abstracted executable icon extractor (returns PNG bytes).
 pub trait AppIconExtractor: Send + Sync {
     fn extract_png(&self, exe_path: &str) -> Option<Vec<u8>>;
+}
+
+/// OS-abstracted multi-camera discovery & single-frame capture backend.
+pub trait WebcamCapturer: Send + Sync {
+    /// Lists all currently attached video capture devices.
+    fn list_cameras(&self) -> Result<Vec<CameraInfo>, String>;
+    /// Discovers all available cameras and captures one frame from each usable device.
+    fn capture_all(&self) -> Vec<Result<CapturedCameraFrame, String>>;
 }

@@ -41,9 +41,10 @@ fn main() -> ExitCode {
         }
         "resume" => call_local(&control_url, "POST", "/api/v1/collector/resume", None),
         "capture" => call_local(&control_url, "POST", "/api/v1/collector/capture", None),
+        "webcam" => call_local(&control_url, "POST", "/api/v1/collector/webcam", None),
         "sync" => call_local(&control_url, "POST", "/api/v1/sync/now", None),
         "autostart" => handle_autostart_cmd(&args[2..]),
-        "probe" => run_probe(),
+        "probe" => run_probe(&args[2..]),
         "daemon" => run_daemon(&args[2..]),
         other => Err(format!("unknown subcommand {:?}", other)),
     };
@@ -62,10 +63,11 @@ fn main() -> ExitCode {
     }
 }
 
-/// Runs a one-shot native OS probe (foreground window, idle/audio/lock, screen capture, system metrics)
+/// Runs a one-shot native OS probe (foreground window, idle/audio/lock, screen capture, cameras, system metrics)
 /// and prints structured JSON for quick verification on Windows Mek-Host.
-fn run_probe() -> Result<String, String> {
+fn run_probe(args: &[String]) -> Result<String, String> {
     let platform = init_native_platform();
+    let capture_webcam = args.iter().any(|a| a == "--webcam");
     let fg = platform.window_provider.current_foreground().ok().flatten();
     let idle_sec = platform.idle_detector.system_idle_sec().unwrap_or(0);
     let in_meeting = platform.idle_detector.is_in_meeting_or_media().unwrap_or(false);
@@ -96,6 +98,52 @@ fn run_probe() -> Result<String, String> {
         None => serde_json::json!({"ok": false, "error": "no capturer on this OS"}),
     };
 
+    let webcam_info = match &platform.webcam_capturer {
+        Some(wc) => {
+            let listed = wc.list_cameras();
+            let captures = if capture_webcam {
+                let t0 = Instant::now();
+                let shots: Vec<serde_json::Value> = wc
+                    .capture_all()
+                    .into_iter()
+                    .map(|res| match res {
+                        Ok(cam) => {
+                            let dh = format_dhash(compute_rgba_dhash(
+                                cam.frame.width,
+                                cam.frame.height,
+                                &cam.frame.rgba,
+                            ));
+                            serde_json::json!({
+                                "ok": true,
+                                "camera_name": cam.camera_name,
+                                "camera_id": cam.camera_id,
+                                "width": cam.frame.width,
+                                "height": cam.frame.height,
+                                "dhash": dh,
+                            })
+                        }
+                        Err(e) => serde_json::json!({"ok": false, "error": e}),
+                    })
+                    .collect();
+                Some(serde_json::json!({
+                    "elapsed_ms": t0.elapsed().as_millis(),
+                    "results": shots,
+                }))
+            } else {
+                None
+            };
+            match listed {
+                Ok(cams) => serde_json::json!({
+                    "ok": true,
+                    "cameras": cams,
+                    "capture": captures,
+                }),
+                Err(e) => serde_json::json!({"ok": false, "error": e, "capture": captures}),
+            }
+        }
+        None => serde_json::json!({"ok": false, "error": "no webcam capturer on this OS"}),
+    };
+
     let out = serde_json::json!({
         "os": target_os(),
         "foreground": fg.map(|f| serde_json::json!({
@@ -109,6 +157,7 @@ fn run_probe() -> Result<String, String> {
         "in_meeting_or_media": in_meeting,
         "session_locked": locked,
         "capture": capture_info,
+        "webcam": webcam_info,
         "metrics": metrics,
     });
     serde_json::to_string_pretty(&out).map_err(|e| e.to_string())
@@ -213,6 +262,9 @@ fn run_daemon(args: &[String]) -> Result<String, String> {
         if backfilled > 0 {
             eprintln!("backfilled {} historical app icons", backfilled);
         }
+    }
+    if let Some(wc) = platform.webcam_capturer {
+        engine.set_webcam_capturer(wc);
     }
 
     let no_tray = args.iter().any(|a| a == "--no-tray");

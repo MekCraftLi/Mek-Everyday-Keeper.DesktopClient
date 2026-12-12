@@ -185,6 +185,12 @@ impl SyncWorker {
             if let Some(we_id) = &asset.window_event_id {
                 req = req.set("X-Window-Event-Id", we_id);
             }
+            if let Some(meta) = &asset.metadata {
+                if let Ok(raw) = serde_json::to_string(meta) {
+                    let ascii_meta = escape_json_ascii(&raw);
+                    req = req.set("X-Metadata", &ascii_meta);
+                }
+            }
 
             let put_result = if exists_on_server {
                 req.set("X-Instant-Dedup", "true").send_bytes(&[])
@@ -306,6 +312,26 @@ fn gzip_json(value: &serde_json::Value) -> Result<Vec<u8>, String> {
     let mut enc = GzEncoder::new(Vec::new(), Compression::default());
     enc.write_all(&raw).map_err(|e| e.to_string())?;
     enc.finish().map_err(|e| e.to_string())
+}
+
+/// Escapes non-ASCII Unicode characters in a JSON string using `\uXXXX` so it is safe
+/// to transmit inside an HTTP header (e.g. `X-Metadata`) even when camera names contain CJK.
+fn escape_json_ascii(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_ascii() && !ch.is_ascii_control() {
+            out.push(ch);
+        } else if ch.is_ascii() {
+            // Preserve valid JSON escapes already emitted by serde_json; strip raw control chars.
+            out.push(' ');
+        } else {
+            let mut buf = [0u16; 2];
+            for unit in ch.encode_utf16(&mut buf) {
+                out.push_str(&format!("\\u{:04x}", unit));
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]

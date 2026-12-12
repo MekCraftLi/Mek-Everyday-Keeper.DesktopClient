@@ -1,6 +1,7 @@
 use crate::core::model::{Asset, CapturedFrame, Entity, MetricSample, Session, WindowEvent};
 use chrono::{TimeZone, Utc};
-use image::{ImageFormat, RgbaImage};
+use image::codecs::jpeg::JpegEncoder;
+use image::{DynamicImage, ImageFormat, RgbaImage};
 use rusqlite::{params, Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -223,7 +224,7 @@ impl LocalStore {
         img.write_to(&mut encoded, ImageFormat::WebP)
             .map_err(|e| format!("encode lossless webp: {}", e))?;
         let bytes = encoded.into_inner();
-        self.save_asset_bytes(
+        self.save_asset_bytes_with_meta(
             asset_id,
             "screenshot",
             device_id,
@@ -235,6 +236,43 @@ impl LocalStore {
             phash,
             window_event_id,
             captured_at,
+            None,
+        )
+    }
+
+    /// Encodes a camera RGBA frame to JPEG (quality 88), saves it on disk with kind="photo"
+    /// and camera metadata, and enqueues it into sync_outbox.
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_camera_photo_frame(
+        &self,
+        asset_id: &str,
+        device_id: &str,
+        frame: &CapturedFrame,
+        phash: Option<String>,
+        window_event_id: Option<String>,
+        captured_at: i64,
+        metadata: Option<serde_json::Value>,
+    ) -> Result<Asset, String> {
+        let img = RgbaImage::from_raw(frame.width, frame.height, frame.rgba.clone())
+            .ok_or_else(|| "invalid RGBA camera frame dimensions".to_string())?;
+        let rgb = DynamicImage::ImageRgba8(img).to_rgb8();
+        let mut bytes = Vec::new();
+        let mut enc = JpegEncoder::new_with_quality(&mut bytes, 88);
+        enc.encode_image(&rgb)
+            .map_err(|e| format!("encode camera jpeg: {}", e))?;
+        self.save_asset_bytes_with_meta(
+            asset_id,
+            "photo",
+            device_id,
+            "image/jpeg",
+            "jpg",
+            &bytes,
+            Some(frame.width),
+            Some(frame.height),
+            phash,
+            window_event_id,
+            captured_at,
+            metadata,
         )
     }
 
@@ -252,6 +290,38 @@ impl LocalStore {
         phash: Option<String>,
         window_event_id: Option<String>,
         captured_at: i64,
+    ) -> Result<Asset, String> {
+        self.save_asset_bytes_with_meta(
+            asset_id,
+            kind,
+            device_id,
+            mime_type,
+            ext,
+            bytes,
+            width,
+            height,
+            phash,
+            window_event_id,
+            captured_at,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_asset_bytes_with_meta(
+        &self,
+        asset_id: &str,
+        kind: &str,
+        device_id: &str,
+        mime_type: &str,
+        ext: &str,
+        bytes: &[u8],
+        width: Option<u32>,
+        height: Option<u32>,
+        phash: Option<String>,
+        window_event_id: Option<String>,
+        captured_at: i64,
+        metadata: Option<serde_json::Value>,
     ) -> Result<Asset, String> {
         let mut hasher = Sha256::new();
         hasher.update(bytes);
@@ -308,8 +378,15 @@ impl LocalStore {
             phash,
             window_event_id,
             captured_at,
-            metadata: None,
+            metadata,
         };
+
+        let meta_str = asset
+            .metadata
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|e| e.to_string())?;
 
         let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
         let tx = conn.transaction().map_err(|e| e.to_string())?;
@@ -333,7 +410,7 @@ impl LocalStore {
                 asset.phash,
                 asset.window_event_id,
                 asset.captured_at,
-                Option::<String>::None,
+                meta_str,
             ],
         )
         .map_err(|e| e.to_string())?;

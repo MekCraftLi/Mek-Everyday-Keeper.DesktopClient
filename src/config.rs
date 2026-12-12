@@ -59,6 +59,8 @@ pub struct CollectorConfig {
     #[serde(default = "default_true")]
     pub enable_screenshots: bool,
     #[serde(default = "default_true")]
+    pub enable_hourly_webcam: bool,
+    #[serde(default = "default_true")]
     pub enable_metrics: bool,
     #[serde(default = "default_dhash_threshold")]
     pub dhash_dedup_threshold: u32,

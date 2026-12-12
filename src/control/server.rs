@@ -9,6 +9,7 @@ use std::time::Duration;
 pub struct CollectorControlState {
     pub paused_until_ms: AtomicI64,
     pub capture_requested: AtomicBool,
+    pub webcam_requested: AtomicBool,
     pub stop_flag: AtomicBool,
 }
 
@@ -17,6 +18,7 @@ impl Default for CollectorControlState {
         Self {
             paused_until_ms: AtomicI64::new(0),
             capture_requested: AtomicBool::new(false),
+            webcam_requested: AtomicBool::new(false),
             stop_flag: AtomicBool::new(false),
         }
     }
@@ -100,6 +102,10 @@ pub fn spawn_local_control_server(
                 }
                 ("POST", "/api/v1/collector/capture") => {
                     control.capture_requested.store(true, Ordering::SeqCst);
+                    (200, serde_json::json!({"status": "queued"}).to_string())
+                }
+                ("POST", "/api/v1/collector/webcam") => {
+                    control.webcam_requested.store(true, Ordering::SeqCst);
                     (200, serde_json::json!({"status": "queued"}).to_string())
                 }
                 ("POST", "/api/v1/sync/now") => {
